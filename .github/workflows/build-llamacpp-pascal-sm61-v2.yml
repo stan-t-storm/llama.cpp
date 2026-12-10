@@ -1,0 +1,81 @@
+name: Build llama.cpp for GTX 1080 (sm_61) + Ryzen 7 1800X (AVX2)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows-cuda:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install CUDA 12.8 Toolkit (Bypass Installer Checks)
+        shell: pwsh
+        run: |
+          $url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe"
+          curl.exe -sL $url -o cuda128.exe
+          New-Item -ItemType Directory -Force -Path C:\cuda128 | Out-Null
+          7z x cuda128.exe -oC:\cuda128 cuda_nvcc\* cuda_cudart\* libcublas* -y | Out-Null
+          Get-ChildItem -Path C:\cuda128 -Directory | ForEach-Object {
+            Get-ChildItem -Path $_.FullName -Directory | ForEach-Object {
+              Copy-Item -Path "$($_.FullName)\*" -Destination C:\cuda128 -Recurse -Force
+            }
+          }
+          Remove-Item cuda128.exe -Force
+          "CUDA_PATH=C:\cuda128" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CUDA_HOME=C:\cuda128" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\cuda128\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake for Pascal (sm_61) and Zen 1 (AVX2, no AVX-512)
+        shell: pwsh
+        env:
+          CUDA_PATH: "C:\cuda128"
+          CUDA_HOME: "C:\cuda128"
+        run: |
+          nvcc --version
+          cmake -B build `
+            -DGGML_CUDA=ON `
+            -DCUDAToolkit_ROOT="C:\cuda128" `
+            -DCMAKE_CUDA_COMPILER="C:\cuda128\bin\nvcc.exe" `
+            -DCMAKE_CUDA_ARCHITECTURES=61 `
+            -DGGML_CUDA_FORCE_MMQ=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX2=ON `
+            -DGGML_AVX512=OFF `
+            -DGGML_AVX512_VBMI=OFF `
+            -DGGML_AVX512_VNNI=OFF `
+            -DGGML_AVX512_BF16=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=ON `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_OPENSSL=OFF
+
+      - name: Build llama-server and llama-cli (Release)
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target llama-server llama-cli -j 4
+
+      - name: Package binaries and CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "build\bin\Release\*.exe" -Destination dist\
+          Copy-Item "build\bin\Release\*.dll" -Destination dist\
+          Copy-Item "C:\cuda128\bin\cudart64_*.dll" -Destination dist\ -ErrorAction SilentlyContinue
+          Copy-Item "C:\cuda128\bin\cublas64_*.dll" -Destination dist\ -ErrorAction SilentlyContinue
+          Copy-Item "C:\cuda128\bin\cublasLt64_*.dll" -Destination dist\ -ErrorAction SilentlyContinue
+          Get-ChildItem dist
+
+      - name: Upload llama.cpp Pascal build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-cpp-win-x64-pascal-sm61-avx2
+          path: dist\*
+          if-no-files-found: error
