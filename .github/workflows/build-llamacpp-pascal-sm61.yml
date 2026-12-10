@@ -1,0 +1,66 @@
+name: Build llama.cpp for GTX 1080 (sm_61) + Ryzen 7 1800X (AVX2)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows-cuda:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check pre-installed CUDA Toolkit on runner
+        shell: pwsh
+        run: |
+          nvcc --version
+          Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake for Pascal (sm_61) and Zen 1 (AVX2, no AVX-512)
+        shell: pwsh
+        run: |
+          cmake -B build `
+            -DGGML_CUDA=ON `
+            -DCMAKE_CUDA_ARCHITECTURES=61 `
+            -DGGML_CUDA_FORCE_MMQ=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX2=ON `
+            -DGGML_AVX512=OFF `
+            -DGGML_AVX512_VBMI=OFF `
+            -DGGML_AVX512_VNNI=OFF `
+            -DGGML_AVX512_BF16=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=ON `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_OPENSSL=OFF
+
+      - name: Build llama-server and llama-cli (Release)
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target llama-server llama-cli -j 4
+
+      - name: Package binaries and CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "build\bin\Release\*.exe" -Destination dist\
+          Copy-Item "build\bin\Release\*.dll" -Destination dist\
+          # Bundle required CUDA runtime & cuBLAS DLLs from the runner's CUDA Toolkit
+          $cudaBin = "$env:CUDA_PATH\bin"
+          Copy-Item "$cudaBin\cudart64_*.dll" -Destination dist\ -ErrorAction SilentlyContinue
+          Copy-Item "$cudaBin\cublas64_*.dll" -Destination dist\ -ErrorAction SilentlyContinue
+          Copy-Item "$cudaBin\cublasLt64_*.dll" -Destination dist\ -ErrorAction SilentlyContinue
+          Get-ChildItem dist
+
+      - name: Upload llama.cpp Pascal build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-cpp-win-x64-pascal-sm61-avx2
+          path: dist\*
+          if-no-files-found: error 
