@@ -1,0 +1,96 @@
+name: Build llama.cpp for GTX 1080 (sm_61) + Ryzen 7 1800X (AVX2) + Pascal Patches
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows-cuda:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply s1mply-parad0x1cal Pascal sm_61 Kernel Patches (Native dp4a FlashAttention + LOP3)
+        shell: pwsh
+        run: |
+          git config user.email "builder@local"
+          git config user.name "Pascal Builder"
+          git clone --depth 1 https://github.com/s1mply-parad0x1cal/llama-cpp-sm61-optimizations.git sm61-patches
+          if (git rev-parse --verify ee46715 2>$null) {
+            Write-Host "Applying combined sm_61 patch via 3-way merge against base ee46715..."
+            git apply --3way --ignore-whitespace sm61-patches\patches\combined-sm61-ee46715-to-e5e44bf.patch
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "3-way merge had conflicts on latest HEAD; falling back to --reject to apply clean hunks."
+              git apply --reject --ignore-whitespace sm61-patches\patches\combined-sm61-ee46715-to-e5e44bf.patch
+              Get-ChildItem -Recurse -Filter "*.rej" | Remove-Item -Force
+            }
+          } else {
+            Write-Warning "Base commit ee46715 not found; applying with --reject."
+            git apply --reject --ignore-whitespace sm61-patches\patches\combined-sm61-ee46715-to-e5e44bf.patch
+            Get-ChildItem -Recurse -Filter "*.rej" | Remove-Item -Force
+          }
+          Remove-Item -Recurse -Force sm61-patches
+          git status --short
+
+      - name: Install VS 2022 C++ Build Tools (CUDA 12.8 Compatible)
+        shell: pwsh
+        run: |
+          choco install visualstudio2022-workload-vctools --package-parameters "--includeRecommended --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64" -y --no-progress
+
+      - name: Install CUDA 12.8 Toolkit (Bypass Installer Checks)
+        shell: pwsh
+        run: |
+          $url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe"
+          curl.exe -sL $url -o cuda128.exe
+          New-Item -ItemType Directory -Force -Path C:\cuda128 | Out-Null
+          7z x cuda128.exe -oC:\cuda128 cuda_nvcc\* cuda_cudart\* libcublas* -y | Out-Null
+          Get-ChildItem -Path C:\cuda128 -Directory | ForEach-Object {
+            Get-ChildItem -Path $_.FullName -Directory | ForEach-Object {
+              Copy-Item -Path "$($_.FullName)\*" -Destination C:\cuda128 -Recurse -Force
+            }
+          }
+          Remove-Item cuda128.exe -Force
+          "CUDA_PATH=C:\cuda128" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CUDA_HOME=C:\cuda128" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\cuda128\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Setup MSVC 2022 x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: "14.44"
+
+      - name: Configure CMake with Ninja for Pascal (sm_61) and Zen 1 (AVX2, no AVX-512)
+        shell: pwsh
+        env:
+          CUDA_PATH: C:\cuda128
+          CUDA_HOME: C:\cuda128
+        run: |
+          nvcc --version
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCUDAToolkit_ROOT="C:\cuda128" -DCMAKE_CUDA_COMPILER="C:\cuda128\bin\nvcc.exe" -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" -DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FORCE_MMQ=ON -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_OPENSSL=OFF
+
+      - name: Build llama-server and llama-cli (Release)
+        shell: pwsh
+        run: |
+          cmake --build build --target llama-server llama-cli -j 4
+
+      - name: Package binaries and CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "build\bin\*.exe" -Destination dist\
+          Copy-Item "build\bin\*.dll" -Destination dist\
+          Copy-Item "C:\cuda128\bin\cudart64_*.dll" -Destination dist\ -ErrorAction SilentlyContinue
+          Copy-Item "C:\cuda128\bin\cublas64_*.dll" -Destination dist\ -ErrorAction SilentlyContinue
+          Copy-Item "C:\cuda128\bin\cublasLt64_*.dll" -Destination dist\ -ErrorAction SilentlyContinue
+          Get-ChildItem dist
+
+      - name: Upload llama.cpp Pascal build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-cpp-win-x64-pascal-sm61-avx2
+          path: dist\*
+          if-no-files-found: error
